@@ -250,7 +250,7 @@ public class MonitorStateService : IDisposable
 
             if (_tlsSecurity.UseTls)
             {
-                AddLog("Sistema", $"Conectado en modo {_tlsSecurity.ModeDisplayName} hacia https://{IpAddress}:{_tlsSecurity.HttpsApiPort}/api/send.", false, false);
+                AddLog("Sistema", $"Conectado en modo {_tlsSecurity.ModeDisplayName} (TCP mTLS 1.3) hacia {IpAddress}:{_tlsSecurity.MonitorGatewayTlsPort}.", false, false);
             }
             else
             {
@@ -279,6 +279,7 @@ public class MonitorStateService : IDisposable
         IsConnected = false;
         try { _udpClient?.Dispose(); } catch { }
         _udpClient = null;
+        _tlsSecurity.ClosePteTlsSession();
         AddLog(ApsMonitor.Resources.MonitorResources.Text("System"), ApsMonitor.Resources.MonitorResources.Text("Disconnected. Monitoring stopped."), false, false);
         NotifyStateChanged();
     }
@@ -471,7 +472,7 @@ public class MonitorStateService : IDisposable
                 if (!tlsRes.IsSuccess)
                     throw new InvalidOperationException($"Error TLS ({tlsRes.StatusCode}): {tlsRes.Error}");
 
-                AddLog("Comando", $"TX CMD [TLS] {SepsaProtocolClient.ToHex(frame)} · enviado por HTTPS/mTLS", true, false);
+                AddLog("Comando", $"TX CMD [TCP mTLS 1.3] {SepsaProtocolClient.ToHex(frame)} · enviado por MonitorGateway", true, false);
                 return true;
             }
 

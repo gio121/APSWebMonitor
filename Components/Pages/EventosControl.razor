@@ -39,7 +39,7 @@
         </MudItem>
         <MudItem xs="12" md="4">
             <MudText Typo="Typo.body2" Class="mt-2">
-                Equipo: @MonitorState.IpAddress · @(MonitorState.UseTls ? $"HTTPS mTLS {MonitorState.TlsSecurity.HttpsApiPort}" : $"UDP {MonitorState.Port}")
+                Equipo: @MonitorState.IpAddress · @(MonitorState.UseTls ? $"TCP mTLS {MonitorState.TlsSecurity.MonitorGatewayTlsPort}" : $"UDP {MonitorState.Port}")
             </MudText>
             <MudText Typo="Typo.caption">Señales añadidas: @(CurrentConfig?.Values.Count ?? 0) en el nodo seleccionado</MudText>
         </MudItem>

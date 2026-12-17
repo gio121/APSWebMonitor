@@ -91,7 +91,7 @@
             <MudTextField @bind-Value="MonitorState.IpAddress" Label="@Ui["Board IP address"]" Variant="Variant.Outlined" Margin="Margin.Dense" Class="mb-3 custom-input" Placeholder="@Ui["E.g. 192.168.1.100"]" Disabled="@MonitorState.IsConnected" />
             @if (MonitorState.UseTls)
             {
-                <MudNumericField T="int" @bind-Value="MonitorState.TlsSecurity.HttpsApiPort" Label="Puerto HTTPS API (TLS/mTLS)" Variant="Variant.Outlined" Margin="Margin.Dense" Class="mb-3 custom-input" Min="1" Max="65535" Disabled="@MonitorState.IsConnected" />
+                <MudNumericField T="int" @bind-Value="MonitorState.TlsSecurity.MonitorGatewayTlsPort" Label="Puerto TCP mTLS (MonitorGateway)" Variant="Variant.Outlined" Margin="Margin.Dense" Class="mb-3 custom-input" Min="1" Max="65535" Disabled="@MonitorState.IsConnected" />
             }
             else
             {

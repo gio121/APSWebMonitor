@@ -7,6 +7,7 @@ using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using Org.BouncyCastle.Asn1.X509;
 using Org.BouncyCastle.Crypto;
 using Org.BouncyCastle.Crypto.Parameters;
 using Org.BouncyCastle.OpenSsl;
@@ -22,19 +23,30 @@ namespace ApsMonitor.Services;
 /// <summary>
 /// Servicio Singleton que gestiona el modo de comunicación del Monitor Web:
 /// - Modo Tradicional (UseTls = false): UDP 50001, HTTP 8080, TCP 9882, WS 8080.
-/// - Modo Seguro TLS / mTLS (UseTls = true): HTTPS 8080 (/api/send, /api/session/*),
-///   HTTPS 16801 (LogGateway), HTTPS 16800 (RecoveryAgent), WSS 8080 y TLS Stream TCP.
+/// - Modo Seguro TLS / mTLS (UseTls = true): TCP + mTLS 1.3 en puerto 16802 (MonitorGateway PTE binario),
+///   HTTPS 16801 (LogGateway), HTTPS 16800 (RecoveryAgent), HTTPS/WSS 8080 y TLS Stream TCP.
 /// Soporta certificados Ed25519 (OID 1.3.101.112), ECDSA y RSA mediante BouncyCastle TLS 1.3/1.2,
 /// superando la limitación de Windows Schannel/CNG con claves Ed25519.
 /// </summary>
 public sealed class TlsSecurityService
 {
+    public const int DefaultMonitorGatewayTlsPort = 16802;
+    public const string ExpectedBoardCommonName = "APS Comms System";
+
     private readonly object _lock = new();
     private bool _useTls = false;
     private bool _allowUntrustedServerCertificate = true;
+    private int _monitorGatewayTlsPort = DefaultMonitorGatewayTlsPort;
     private int _httpsApiPort = 8080;
     private int _logGatewayTlsPort = 16801;
     private int _recoveryAgentTlsPort = 16800;
+
+    private readonly SemaphoreSlim _pteTlsGate = new(1, 1);
+    private Stream? _pteTlsStream;
+    private string? _pteTlsHost;
+    private int _pteTlsPort;
+    private readonly PteFrameStreamParser _pteParser = new();
+    private readonly Queue<byte[]> _ptePendingFrames = new();
 
     private Org.BouncyCastle.X509.X509Certificate? _bcRootCa;
     private List<Org.BouncyCastle.X509.X509Certificate> _bcClientChain = new();
@@ -77,6 +89,19 @@ public sealed class TlsSecurityService
         {
             lock (_lock) _allowUntrustedServerCertificate = value;
             NotifyChanged();
+        }
+    }
+
+    public int MonitorGatewayTlsPort
+    {
+        get { lock (_lock) return _monitorGatewayTlsPort; }
+        set
+        {
+            if (value is >= 1 and <= 65535)
+            {
+                lock (_lock) _monitorGatewayTlsPort = value;
+                NotifyChanged();
+            }
         }
     }
 
@@ -575,7 +600,7 @@ public sealed class TlsSecurityService
     [System.Diagnostics.DebuggerNonUserCode]
     public async Task<Stream> ConnectTlsStreamAsync(string host, int port, CancellationToken ct = default)
     {
-        var tcp = new TcpClient();
+        var tcp = new TcpClient { NoDelay = true };
         try
         {
             await tcp.ConnectAsync(host, port, ct);
@@ -595,7 +620,7 @@ public sealed class TlsSecurityService
             }
 
             var protocol = new TlsClientProtocol(netStream);
-            var tlsClient = new SepsaBcTlsClient(host, rootCa, clientChain, clientKey, allowUntrusted);
+            var tlsClient = new SepsaBcTlsClient(host, rootCa, clientChain, clientKey, allowUntrusted, ExpectedBoardCommonName);
 
             Exception? handshakeError = await Task.Run<Exception?>(() =>
             {
@@ -608,7 +633,7 @@ public sealed class TlsSecurityService
                 {
                     return ex;
                 }
-            }, ct);
+            }, ct).WaitAsync(ct);
 
             if (handshakeError != null)
             {
@@ -627,17 +652,154 @@ public sealed class TlsSecurityService
     }
 
     /// <summary>
-    /// Envía una trama SEPSA cifrada mediante HTTPS POST a https://&lt;host&gt;:&lt;HttpsApiPort&gt;/api/send.
+    /// Cierra la sesión TCP + mTLS 1.3 persistente del puerto MonitorGateway (16802) si está abierta.
+    /// </summary>
+    public void ClosePteTlsSession()
+    {
+        if (!_pteTlsGate.Wait(TimeSpan.FromMilliseconds(250)))
+        {
+            try { _pteTlsStream?.Dispose(); } catch { }
+            return;
+        }
+
+        try
+        {
+            DisposePteTlsSessionUnsafe();
+        }
+        finally
+        {
+            _pteTlsGate.Release();
+        }
+    }
+
+    private void DisposePteTlsSessionUnsafe()
+    {
+        try { _pteTlsStream?.Dispose(); } catch { }
+        _pteTlsStream = null;
+        _pteTlsHost = null;
+        _pteTlsPort = 0;
+        _pteParser.Reset();
+        _ptePendingFrames.Clear();
+    }
+
+    /// <summary>
+    /// Verifica el handshake TCP + mTLS 1.3 contra MonitorGateway en el puerto configurado (16802).
+    /// </summary>
+    public async Task TestMonitorGatewayTlsAsync(string host, CancellationToken ct = default)
+    {
+        var cleanHost = ExtractHost(host);
+        int port = MonitorGatewayTlsPort;
+        await using var stream = await ConnectTlsStreamAsync(cleanHost, port, ct);
+    }
+
+    /// <summary>
+    /// Envía una trama binaria PTE directamente sobre TCP + mTLS 1.3 (puerto 16802 de MonitorGateway,
+    /// sin envoltura HTTP/JSON) y reensambla la trama binaria PTE de respuesta desde el stream TLS.
     /// </summary>
     public async Task<SepsaExchangeResult> SendSepsaFrameOverTlsAsync(
         string host,
         ReadOnlyMemory<byte> frame,
         CancellationToken ct = default)
     {
-        var baseUrl = BuildHttpBaseUrl(host, HttpsApiPort);
-        using var httpClient = CreateHttpClient(TimeSpan.FromSeconds(5));
-        var sepsaClient = new SepsaProtocolClient(httpClient);
-        return await sepsaClient.SendAsync(baseUrl, frame, ct);
+        var cleanHost = ExtractHost(host);
+        int port = MonitorGatewayTlsPort;
+        var endpointUri = new Uri($"tls://{cleanHost}:{port}");
+
+        if (!PteFrameStreamParser.IsValidFrame(frame.Span))
+        {
+            return SepsaExchangeResult.Failed(
+                endpointUri,
+                HttpStatusCode.BadRequest,
+                "Trama PTE inválida: se requiere sync 0xAA, longitud LE entre 7 y 65507 bytes y checksum válido.");
+        }
+
+        await _pteTlsGate.WaitAsync(ct);
+        try
+        {
+            Exception? lastError = null;
+
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                bool reusedConnection = _pteTlsStream != null
+                    && string.Equals(_pteTlsHost, cleanHost, StringComparison.OrdinalIgnoreCase)
+                    && _pteTlsPort == port;
+
+                try
+                {
+                    if (!reusedConnection)
+                    {
+                        DisposePteTlsSessionUnsafe();
+                        _pteTlsStream = await ConnectTlsStreamAsync(cleanHost, port, ct);
+                        _pteTlsHost = cleanHost;
+                        _pteTlsPort = port;
+                    }
+
+                    // Descartar posibles tramas rezagadas de peticiones previas antes de enviar la nueva
+                    _ptePendingFrames.Clear();
+
+                    await _pteTlsStream!.WriteAsync(frame, ct);
+                    await _pteTlsStream.FlushAsync(ct);
+
+                    byte[] responseFrame = await ReadNextPteFrameUnsafeAsync(_pteTlsStream, ct);
+                    return SepsaExchangeResult.Success(
+                        endpointUri,
+                        HttpStatusCode.OK,
+                        responseFrame.Select(b => (int)b).ToArray());
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    // Si la lectura excedió el timeout, cerrar la sesión para desbloquear el socket subyacente
+                    DisposePteTlsSessionUnsafe();
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    lastError = ex;
+                    DisposePteTlsSessionUnsafe();
+
+                    // Solo reintentar automáticamente si falló una conexión reutilizada previamente abierta
+                    if (!reusedConnection)
+                        break;
+                }
+            }
+
+            return SepsaExchangeResult.Failed(
+                endpointUri,
+                HttpStatusCode.BadGateway,
+                lastError?.Message ?? "Error en comunicación TCP + mTLS 1.3 con MonitorGateway.");
+        }
+        finally
+        {
+            _pteTlsGate.Release();
+        }
+    }
+
+    private async Task<byte[]> ReadNextPteFrameUnsafeAsync(Stream tlsStream, CancellationToken ct)
+    {
+        if (_ptePendingFrames.Count > 0)
+            return _ptePendingFrames.Dequeue();
+
+        var readBuffer = new byte[16384];
+        var parsedFrames = new List<byte[]>(4);
+
+        while (true)
+        {
+            int bytesRead = await tlsStream.ReadAsync(readBuffer.AsMemory(), ct);
+            if (bytesRead <= 0)
+                throw new EndOfStreamException("El servidor MonitorGateway cerró el stream TLS.");
+
+            parsedFrames.Clear();
+            _pteParser.Feed(readBuffer.AsSpan(0, bytesRead), parsedFrames);
+
+            if (parsedFrames.Count > 0)
+            {
+                for (int i = 1; i < parsedFrames.Count; i++)
+                {
+                    _ptePendingFrames.Enqueue(parsedFrames[i]);
+                }
+                return parsedFrames[0];
+            }
+        }
     }
 
     public bool ValidateServerCertificate(
@@ -681,6 +843,7 @@ public sealed class TlsSecurityService
 
     private void NotifyChanged()
     {
+        ClosePteTlsSession();
         OnSettingsChanged?.Invoke();
         OnChanged?.Invoke();
     }
@@ -695,13 +858,15 @@ public sealed class TlsSecurityService
         private readonly List<Org.BouncyCastle.X509.X509Certificate> _clientChain;
         private readonly AsymmetricKeyParameter? _clientPrivateKey;
         private readonly bool _allowUntrusted;
+        private readonly string? _expectedServerCn;
 
         public SepsaBcTlsClient(
             string targetHost,
             Org.BouncyCastle.X509.X509Certificate? rootCa,
             List<Org.BouncyCastle.X509.X509Certificate> clientChain,
             AsymmetricKeyParameter? clientPrivateKey,
-            bool allowUntrusted)
+            bool allowUntrusted,
+            string? expectedServerCn = null)
             : base(new BcTlsCrypto())
         {
             _targetHost = targetHost;
@@ -709,6 +874,7 @@ public sealed class TlsSecurityService
             _clientChain = clientChain;
             _clientPrivateKey = clientPrivateKey;
             _allowUntrusted = allowUntrusted;
+            _expectedServerCn = expectedServerCn;
         }
 
         protected override ProtocolVersion[] GetSupportedVersions() =>
@@ -739,7 +905,7 @@ public sealed class TlsSecurityService
         }
 
         public override TlsAuthentication GetAuthentication() =>
-            new SepsaBcTlsAuthentication(m_context, (BcTlsCrypto)Crypto, _rootCa, _clientChain, _clientPrivateKey, _allowUntrusted);
+            new SepsaBcTlsAuthentication(m_context, (BcTlsCrypto)Crypto, _rootCa, _clientChain, _clientPrivateKey, _allowUntrusted, _expectedServerCn);
     }
 
     [System.Diagnostics.DebuggerNonUserCode]
@@ -751,6 +917,7 @@ public sealed class TlsSecurityService
         private readonly List<Org.BouncyCastle.X509.X509Certificate> _clientChain;
         private readonly AsymmetricKeyParameter? _clientPrivateKey;
         private readonly bool _allowUntrusted;
+        private readonly string? _expectedServerCn;
 
         public SepsaBcTlsAuthentication(
             TlsContext context,
@@ -758,7 +925,8 @@ public sealed class TlsSecurityService
             Org.BouncyCastle.X509.X509Certificate? rootCa,
             List<Org.BouncyCastle.X509.X509Certificate> clientChain,
             AsymmetricKeyParameter? clientPrivateKey,
-            bool allowUntrusted)
+            bool allowUntrusted,
+            string? expectedServerCn = null)
         {
             _context = context;
             _crypto = crypto;
@@ -766,6 +934,7 @@ public sealed class TlsSecurityService
             _clientChain = clientChain;
             _clientPrivateKey = clientPrivateKey;
             _allowUntrusted = allowUntrusted;
+            _expectedServerCn = expectedServerCn;
         }
 
         public void NotifyServerCertificate(TlsServerCertificate serverCertificate)
@@ -801,6 +970,16 @@ public sealed class TlsSecurityService
 
                     if (!verified && !_allowUntrusted)
                         throw new TlsFatalAlert(AlertDescription.unknown_ca);
+
+                    // Verificar CN de la placa ("APS Comms System") sin validar IP/SAN (las interfaces pueden usar DHCP)
+                    if (!string.IsNullOrWhiteSpace(_expectedServerCn) && !_allowUntrusted)
+                    {
+                        var cnValues = leaf.SubjectDN.GetValueList(X509Name.CN);
+                        bool cnMatches = cnValues.Any(v =>
+                            string.Equals(v?.ToString(), _expectedServerCn, StringComparison.Ordinal));
+                        if (!cnMatches)
+                            throw new TlsFatalAlert(AlertDescription.bad_certificate);
+                    }
                 }
                 catch (TlsFatalAlert)
                 {
@@ -946,7 +1125,7 @@ public sealed class TlsSecurityService
                 {
                     return (0, ex);
                 }
-            }, cancellationToken);
+            }).WaitAsync(cancellationToken);
 
             if (error != null)
                 throw new IOException($"Error de lectura en stream TLS: {error.Message}", error);
@@ -966,7 +1145,7 @@ public sealed class TlsSecurityService
                 {
                     return (0, ex);
                 }
-            }, cancellationToken);
+            }).WaitAsync(cancellationToken);
 
             if (error != null)
                 throw new IOException($"Error de lectura en stream TLS: {error.Message}", error);

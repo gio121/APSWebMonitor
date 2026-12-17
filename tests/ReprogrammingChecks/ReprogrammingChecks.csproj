@@ -13,6 +13,7 @@
     <Compile Include="../../Services/ReprogrammingService.cs" Link="ReprogrammingService.cs" />
     <Compile Include="../../Services/SftpFirmwareUploader.cs" Link="SftpFirmwareUploader.cs" />
     <Compile Include="../../Services/SepsaProtocolClient.cs" Link="SepsaProtocolClient.cs" />
+    <Compile Include="../../Services/PteFrameStreamParser.cs" Link="PteFrameStreamParser.cs" />
     <Compile Include="../../Services/TlsSecurityService.cs" Link="TlsSecurityService.cs" />
   </ItemGroup>
   <Import Project="../LocalizationResources.props" />

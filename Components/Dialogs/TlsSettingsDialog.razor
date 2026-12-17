@@ -52,7 +52,12 @@
                         <MudText Typo="Typo.caption" Class="text-muted">
                             Carga rápida desde <code>APSComms/Credentials</code>:
                         </MudText>
-                        <div class="d-flex gap-2">
+                        <div class="d-flex flex-wrap gap-2">
+                            <MudButton Variant="Variant.Outlined" Size="Size.Small" Color="Color.Primary"
+                                       StartIcon="@Icons.Material.Filled.MonitorHeart"
+                                       OnClick="@(() => LoadWslPreset("sepsa_aps_monitor"))">
+                                Perfil Monitor (mTLS · 16802)
+                            </MudButton>
                             <MudButton Variant="Variant.Outlined" Size="Size.Small" Color="Color.Success"
                                        StartIcon="@Icons.Material.Filled.Bolt"
                                        OnClick="@(() => LoadWslPreset("sepsa_aps_supertool"))">
@@ -72,21 +77,28 @@
             <MudPaper Class="pa-3" Outlined="true" Style="border-radius: 8px;">
                 <MudText Typo="Typo.subtitle2" Class="fw-bold mb-2">Puertos y Verificación del Servidor</MudText>
                 <MudGrid Spacing="2">
-                    <MudItem xs="12" sm="4">
+                    <MudItem xs="12" sm="6">
+                        <MudNumericField T="int" @bind-Value="TlsSecurity.MonitorGatewayTlsPort"
+                                         Label="Puerto TCP mTLS MonitorGateway"
+                                         Min="1" Max="65535"
+                                         Variant="Variant.Outlined" Margin="Margin.Dense"
+                                         HelperText="PTE binario sobre mTLS 1.3 (16802)" />
+                    </MudItem>
+                    <MudItem xs="12" sm="6">
                         <MudNumericField T="int" @bind-Value="TlsSecurity.HttpsApiPort"
                                          Label="Puerto HTTPS / WSS API"
                                          Min="1" Max="65535"
                                          Variant="Variant.Outlined" Margin="Margin.Dense"
                                          HelperText="MonitorManager (8080)" />
                     </MudItem>
-                    <MudItem xs="12" sm="4">
+                    <MudItem xs="12" sm="6">
                         <MudNumericField T="int" @bind-Value="TlsSecurity.LogGatewayTlsPort"
                                          Label="Puerto HTTPS LogGateway"
                                          Min="1" Max="65535"
                                          Variant="Variant.Outlined" Margin="Margin.Dense"
                                          HelperText="APS LogGateway (16801)" />
                     </MudItem>
-                    <MudItem xs="12" sm="4">
+                    <MudItem xs="12" sm="6">
                         <MudNumericField T="int" @bind-Value="TlsSecurity.RecoveryAgentTlsPort"
                                          Label="Puerto HTTPS Recovery"
                                          Min="1" Max="65535"
@@ -143,7 +155,7 @@
                     <div>
                         <MudText Typo="Typo.subtitle2" Class="fw-bold">Certificado de Cliente para mTLS (Mutual TLS)</MudText>
                         <MudText Typo="Typo.caption" Class="text-muted">
-                            Requerido por servicios mTLS de APSComms (<code>CN=APS Supertool</code>, <code>CN=APS Log Reader</code>, Ed25519).
+                            Requerido por servicios mTLS de APSComms (<code>CN=APS Monitor</code> para puerto 16802, <code>CN=APS Supertool</code>, <code>CN=APS Log Reader</code>, Ed25519).
                         </MudText>
                     </div>
                     @if (TlsSecurity.HasClientCertificate)
@@ -458,6 +470,15 @@
                 return;
             }
 
+            if (TlsSecurity.ClientCertSubject.Contains("APS Monitor", StringComparison.OrdinalIgnoreCase))
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                await TlsSecurity.TestMonitorGatewayTlsAsync(host, cts.Token);
+                _testResultSuccess = true;
+                _testResultMessage = $"Handshake TCP + mTLS 1.3 ({TlsSecurity.ClientKeyAlgorithm}) exitoso con MonitorGateway en {host}:{TlsSecurity.MonitorGatewayTlsPort}.";
+                return;
+            }
+
             var candidateUrls = new List<string>();
             if (TlsSecurity.ClientCertSubject.Contains("APS Log Reader", StringComparison.OrdinalIgnoreCase))
             {
@@ -469,6 +490,19 @@
             }
             else
             {
+                try
+                {
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+                    await TlsSecurity.TestMonitorGatewayTlsAsync(host, cts.Token);
+                    _testResultSuccess = true;
+                    _testResultMessage = $"Handshake TCP + mTLS 1.3 ({TlsSecurity.ClientKeyAlgorithm}) exitoso con MonitorGateway en {host}:{TlsSecurity.MonitorGatewayTlsPort}.";
+                    return;
+                }
+                catch
+                {
+                    // Fallback a endpoints HTTPS si MonitorGateway no responde o usa otro certificado
+                }
+
                 candidateUrls.Add($"https://{host}:{TlsSecurity.LogGatewayTlsPort}/api/v1/health");
                 candidateUrls.Add($"https://{host}:{TlsSecurity.RecoveryAgentTlsPort}/api/v1/ping");
                 candidateUrls.Add($"https://{host}:{TlsSecurity.HttpsApiPort}/api/session/info");

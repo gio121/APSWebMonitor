@@ -10,6 +10,7 @@
     <Compile Include="../../Services/SyslogParser.cs" Link="SyslogParser.cs" />
     <Compile Include="../../Services/ApsLogClient.cs" Link="ApsLogClient.cs" />
     <Compile Include="../../Services/SepsaProtocolClient.cs" Link="SepsaProtocolClient.cs" />
+    <Compile Include="../../Services/PteFrameStreamParser.cs" Link="PteFrameStreamParser.cs" />
     <Compile Include="../../Services/TlsSecurityService.cs" Link="TlsSecurityService.cs" />
   </ItemGroup>
   <Import Project="../LocalizationResources.props" />
