@@ -597,30 +597,65 @@ public class TrdpPcapParserService
         long targetComId, 
         string targetIp)
     {
-        if (pktBytes.Length < 14) return null;
+        if (pktBytes == null || pktBytes.Length < 14) return null;
 
+        int ipOffset = -1;
+
+        // 1. Cabecera Ethernet estándar (14 bytes)
         int etherType = (pktBytes[12] << 8) | pktBytes[13];
-        int ipOffset = 14;
-
-        if (etherType == 0x8100) // VLAN 802.1Q
+        if (etherType == 0x8100 || etherType == 0x88A8 || etherType == 0x9100) // VLAN 802.1Q / QinQ
         {
-            ipOffset = 18;
-            etherType = (pktBytes[16] << 8) | pktBytes[17];
+            int vlanOffset = 14;
+            while ((etherType == 0x8100 || etherType == 0x88A8 || etherType == 0x9100) && pktBytes.Length >= vlanOffset + 4)
+            {
+                etherType = (pktBytes[vlanOffset + 2] << 8) | pktBytes[vlanOffset + 3];
+                vlanOffset += 4;
+            }
+            if (etherType == 0x0800 && pktBytes.Length >= vlanOffset + 20)
+            {
+                ipOffset = vlanOffset;
+            }
+        }
+        else if (etherType == 0x0800 && pktBytes.Length >= 34)
+        {
+            ipOffset = 14;
         }
 
-        // Support standard IPv4 (0x0800) and Linux Cooked capture if packet starts at IP header
-        if (etherType != 0x0800 || pktBytes.Length < ipOffset + 20)
+        // 2. DLT_NULL / Loopback (4 bytes de familia antes de la cabecera IP)
+        if (ipOffset < 0 && pktBytes.Length >= 24)
         {
-            // If raw IP packet (no Ethernet header, e.g. from raw socket)
-            if (pktBytes.Length >= 20 && (pktBytes[0] >> 4) == 4)
+            uint family = BitConverter.ToUInt32(pktBytes, 0);
+            if ((family == 2 || family == 24 || family == 28 || family == 30) && (pktBytes[4] >> 4) == 4)
             {
-                ipOffset = 0;
+                ipOffset = 4;
+            }
+        }
+
+        // 3. Linux Cooked Capture v1 (SLL - 16 bytes) o v2 (SLL2 - 20 bytes)
+        if (ipOffset < 0 && pktBytes.Length >= 36)
+        {
+            int sllProto = (pktBytes[14] << 8) | pktBytes[15];
+            if (sllProto == 0x0800 && (pktBytes[16] >> 4) == 4)
+            {
+                ipOffset = 16;
             }
             else
             {
-                return null;
+                int sll2Proto = (pktBytes[0] << 8) | pktBytes[1];
+                if (sll2Proto == 0x0800 && (pktBytes[20] >> 4) == 4)
+                {
+                    ipOffset = 20;
+                }
             }
         }
+
+        // 4. Raw IP sin capa de enlace (directo IPv4)
+        if (ipOffset < 0 && pktBytes.Length >= 20 && (pktBytes[0] >> 4) == 4)
+        {
+            ipOffset = 0;
+        }
+
+        if (ipOffset < 0 || pktBytes.Length < ipOffset + 20) return null;
 
         int ipHeaderLen = (pktBytes[ipOffset] & 0x0F) * 4;
         byte protocol = pktBytes[ipOffset + 9];
